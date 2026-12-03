@@ -66,6 +66,30 @@ const CORE = [[0.49999,4],[0.4999,12],[0.4999,4],[0.499,3]];
 const CASCADE = [[0.49999,4],[0.4999,4],[0.499,3],[0.49,3]];
 const MASK = 0x3fffffff;
 
+function runWeight(black, pos, run) {
+  const first = black[pos];
+  switch (run) {
+    case 1: return first;
+    case 2: return first * black[pos+1];
+    case 3: return first * black[pos+1] * black[pos+2];
+    default: {
+      let weight = first;
+      for (let x = pos+1; x < pos+run; x++) weight *= black[x];
+      return weight;
+    }
+  }
+}
+
+function addRunMass(post, pos, run, mass) {
+  switch (run) {
+    case 1: post[pos] += mass; break;
+    case 2: post[pos] += mass; post[pos+1] += mass; break;
+    case 3: post[pos] += mass; post[pos+1] += mass; post[pos+2] += mass; break;
+    default:
+      for (let x = pos; x < pos+run; x++) post[x] += mass;
+  }
+}
+
 function compileClue(clue, length) {
   const sum = clue.reduce((a, b) => a + b, 0);
   if (sum + Math.max(0, clue.length - 1) > length ||
@@ -97,6 +121,11 @@ class Solver {
     Object.assign(this, { puzzle, W, H, N, top: 0, units: 0, limit: Infinity });
     this.lines = [...rows, ...cols].map((c, id) => compileClue(c, id < H ? W : H));
     this.grid = new Int8Array(N);
+    this.boundDirty = new Uint8Array(W + H).fill(1);
+    this.boundPrefix = new Uint32Array(L + 1);
+    this.boundFixed = new Int8Array(L + 1);
+    this.boundReach = new Uint8Array(L + 1);
+    this.boundPlace = new Uint8Array((L + 1) * (L + 1));
     this.trail = new Int32Array(N);
     this.F = Array.from({length: 3}, () => new Int32Array(L + 1));
     this.dirty = new Int32Array(Math.max(W + H, 2 * N));
@@ -126,10 +155,17 @@ class Solver {
   assign(i, value) {
     this.grid[i] = value;
     this.trail[this.top++] = i;
+    this.boundDirty[(i / this.W) | 0] = 1;
+    this.boundDirty[this.H + i % this.W] = 1;
   }
 
   undoMain(mark) {
-    while (this.top > mark) this.grid[this.trail[--this.top]] = UNKNOWN;
+    while (this.top > mark) {
+      const i = this.trail[--this.top];
+      this.grid[i] = UNKNOWN;
+      this.boundDirty[(i / this.W) | 0] = 1;
+      this.boundDirty[this.H + i % this.W] = 1;
+    }
   }
 
   enqueue(id) {
@@ -272,12 +308,20 @@ class Solver {
     const dfs = () => {
       if (this.top === N) return verify(this.puzzle, grid);
       if (++nodes > nodeLim || this.units >= stop) return false;
+      let count = 0, cursor = 0, rankedUnknown = 0;
       while (this.top < N && this.units < stop) {
-        const count = this.selectProbeCandidates(frontierOnly);
+        const passStart = this.top, unknown = N - passStart;
+        if (!count || 5 * unknown <= 4 * rankedUnknown || frontierOnly) {
+          count = this.selectProbeCandidates(frontierOnly);
+          rankedUnknown = unknown;
+          cursor = 0;
+        }
         let best = -1, product = -1, balance = -1, tightness = Infinity, pref = FILLED;
         let moved = false;
         for (let n = 0; n < count; n++) {
-          const i = this.candidates[n], mark = this.top;
+          const i = this.candidates[cursor], mark = this.top;
+          if (++cursor === count) cursor = 0;
+          if (grid[i]) continue;
           const r1 = this.guess(i, FILLED, stop);
           if (r1 === 1 && this.top === N && verify(this.puzzle, grid)) return true;
           if (r1 !== 1 || this.top === N) {
@@ -327,7 +371,15 @@ class Solver {
             pref = g1 >= g0 ? FILLED : EMPTY;
           }
         }
-        if (moved) continue;
+        if (moved) {
+          // Preserve the gain tie-break based on the current unknown counts.
+          for (let k = passStart; k < this.top; k++) {
+            const j = trail[k];
+            this.rowUnk[(j / this.W) | 0]--;
+            this.colUnk[j % this.W]--;
+          }
+          continue;
+        }
         if (best < 0) return false;
         const mark = this.top;
         for (const v of [pref, 3-pref]) {
@@ -346,7 +398,116 @@ class Solver {
     return false;
   }
 
-  bpLine(line, length) {
+  // Displacement g counts surplus whites before block k. Mark each possible
+  // placement reached from the left, then retain those that reach the end.
+  rebuildBounds(id, plan, length) {
+    const { runs, starts, span, rMin, rMax } = plan;
+    const { boundFixed: fixed, boundPrefix: prefix, boundReach: reach,
+            boundPlace: supported } = this;
+    this.boundDirty[id] = 0;
+    plan.clipped = false;
+    if (!runs.length || span === 1) return;
+    const row = id < this.H, start = row ? id * this.W : id - this.H;
+    const stride = row ? 1 : this.W;
+    let known = 0;
+    for (let i = 0, j = start; i < length; i++, j += stride) {
+      const v = fixed[i] = this.grid[j];
+      known += +(v !== UNKNOWN);
+      prefix[i+1] = prefix[i] + +(v === EMPTY);
+    }
+    if (!known || known === length) return;
+    reach.fill(0, 0, span);
+    reach[0] = 1;
+    for (let k = 0; k < runs.length; k++) {
+      const start = starts[k], run = runs[k], base = k * span, sep = k+1 < runs.length;
+      let waiting = 0;
+      for (let g = 0; g < span; g++) {
+        const pos = start + g, end = pos + run;
+        waiting = reach[g] || (waiting && fixed[pos-1] !== FILLED);
+        reach[g] = supported[base+g] = +(waiting && prefix[end] === prefix[pos] &&
+                                          (!sep || fixed[end] !== FILLED));
+      }
+    }
+    const slack = span - 1, tail = starts[runs.length];
+    reach[slack] = 1;
+    for (let g = slack-1; g >= 0; g--)
+      reach[g] = +(reach[g+1] && fixed[tail+g] !== FILLED);
+    let kept = 0;
+    for (let k = runs.length-1; k >= 0; k--) {
+      const base = k * span, start = starts[k];
+      let lo = span, hi = -1, waiting = 0;
+      for (let g = slack; g >= 0; g--) {
+        const active = supported[base+g] && reach[g];
+        if (active) {
+          lo = g;
+          if (hi < 0) hi = g;
+        }
+        waiting = reach[g] = +(active || (waiting && fixed[start+g] !== FILLED));
+      }
+      if (hi < 0) return;
+      rMin[k] = lo; rMax[k] = hi;
+      kept += hi - lo + 1;
+    }
+    plan.clipped = kept < runs.length * span;
+  }
+
+  clippedMass(plan) {
+    const { runs, starts, span, forward, placement, backward, black, white, rMin, rMax } = plan;
+    const { post, ext } = this, count = runs.length, slack = span - 1;
+    forward[0] = 1;
+    for (let g = 1; g <= rMax[0]; g++) forward[g] = forward[g-1] * white[g-1];
+    for (let k = 0; k < count; k++) {
+      const lo = rMin[k], hi = rMax[k], base = k*span, next = base+span;
+      const start = starts[k], run = runs[k], nextStart = starts[k+1];
+      const sepWeight = k+1 < count ? white : plan.unitWeight;
+      const first = runWeight(black, start+lo, run) * sepWeight[start+lo+run];
+      placement[base+lo] = first;
+      let previous = forward[next+lo] = forward[base+lo] * first;
+      for (let g = lo+1; g <= hi; g++) {
+        const pos = start+g, j = base+g;
+        const weight = runWeight(black, pos, run) * sepWeight[pos+run];
+        placement[j] = weight;
+        previous = forward[next+g] = forward[j]*weight + previous*white[nextStart+g-1];
+      }
+      // Beyond this block's last placement the next row can only take whites.
+      const nextHi = k+1 < count ? rMax[k+1] : slack;
+      for (let g = hi+1; g <= nextHi; g++)
+        previous = forward[next+g] = previous * white[nextStart+g-1];
+    }
+    const total = forward[count*span+slack];
+    if (!(total > 1e-190) || !Number.isFinite(total)) return false;
+    backward[slack] = 1;
+    for (let g = slack-1; g >= rMin[count-1]; g--) {
+      const pos = starts[count]+g;
+      backward[g] = white[pos]*backward[g+1];
+      ext[pos] += forward[count*span+g]*backward[g];
+    }
+    for (let k = count-1; k >= 0; k--) {
+      const base = k*span, start = starts[k], run = runs[k], lo = rMin[k], hi = rMax[k];
+      let nextBack = 0;
+      for (let g = hi; g >= lo; g--) {
+        const pos = start+g, j = base+g;
+        const fillEdge = placement[j]*backward[g], emptyEdge = white[pos]*nextBack;
+        nextBack = backward[g] = fillEdge + emptyEdge;
+        const mass = placement[j] = forward[j]*fillEdge;
+        ext[pos] += forward[j]*emptyEdge;
+        if (mass) addRunMass(post, pos, run, mass);
+      }
+      // A preceding placement may arrive before this block's first position.
+      const prevLo = k ? rMin[k-1] : 0;
+      for (let g = lo-1; g >= prevLo; g--) {
+        const pos = start+g;
+        nextBack = backward[g] = white[pos]*nextBack;
+        ext[pos] += forward[base+g]*nextBack;
+      }
+      if (k+1 < count) {
+        for (let g = hi; g >= lo; g--) ext[start+g+run] += placement[base+g];
+      }
+    }
+    return true;
+  }
+
+  bpLine(line, length, repeatId = -1) {
     const { input, ext, post } = this;
     let plan = line.runPlan;
     if (!plan) {
@@ -363,9 +524,11 @@ class Solver {
       const span = length - minimum + 1;
       if (!line.M || span < 1) return false;
       starts.push(minimum);
-      plan = line.runPlan = { runs, starts, span,
+      plan = line.runPlan = { runs, starts, span, clipped: false,
+        rMin: new Int32Array(runs.length), rMax: new Int32Array(runs.length),
         forward: new Float64Array((runs.length + 1) * span),
-        placement: new Float64Array(runs.length * span), backward: new Float64Array(span),
+        placement: new Float64Array(runs.length * span), backward: new Float64Array(span+1),
+        unitWeight: new Float64Array(length+1).fill(1),
         black: new Float64Array(length), white: new Float64Array(length) };
     }
     const { runs, starts, span, forward, placement, backward, black, white } = plan;
@@ -375,22 +538,27 @@ class Solver {
       black[i] = p * scale; white[i] = e * scale;
       ext[i] = 0; post[i] = 0;
     }
+    if (repeatId >= 0 && this.boundDirty[repeatId]) this.rebuildBounds(repeatId, plan, length);
+    if (repeatId >= 0 && plan.clipped) {
+      if (!this.clippedMass(plan)) return this.dfaLine(line, length);
+      return this.finishMass(line, length);
+    }
     // At (k,g), k runs and g surplus whites have been consumed. Every
     // arrangement is a unique path of surplus-white and whole-run edges.
     forward[0] = 1;
     for (let g = 1; g <= slack; g++) forward[g] = forward[g-1] * white[g-1];
     for (let k = 0; k < count; k++) {
       const base = k * span, next = base + span, start = starts[k], run = runs[k];
-      const separator = k + 1 < count;
-      let previous = 0;
-      for (let g = 0; g < span; g++) {
+      const sepWeight = k+1 < count ? white : plan.unitWeight;
+      const first = runWeight(black, start, run) * sepWeight[start+run];
+      placement[base] = first;
+      let previous = forward[next] = forward[base] * first;
+      for (let g = 1; g < span; g++) {
         const pos = start + g, end = pos + run, j = base + g;
-        let weight = black[pos];
-        for (let x = pos + 1; x < end; x++) weight *= black[x];
-        if (separator) weight *= white[end];
+        const weight = runWeight(black, pos, run) * sepWeight[end];
         placement[j] = weight;
         const incoming = forward[j] * weight;
-        previous = forward[next + g] = g ? incoming + previous * white[starts[k+1] + g - 1] : incoming;
+        previous = forward[next + g] = incoming + previous * white[starts[k+1] + g - 1];
       }
     }
     const total = forward[count * span + slack];
@@ -404,22 +572,31 @@ class Solver {
       backward[g] = white[pos] * backward[g+1];
       ext[pos] += forward[count * span + g] * backward[g];
     }
+    // The permanent zero sentinel at slack+1 supplies the empty right edge.
     for (let k = count-1; k >= 0; k--) {
-      const base = k * span, start = starts[k], run = runs[k], separator = k+1 < count;
+      const base = k * span, start = starts[k], run = runs[k];
       for (let g = slack; g >= 0; g--) {
         const pos = start + g, j = base + g;
         const fillEdge = placement[j] * backward[g];
-        const emptyEdge = g < slack ? white[pos] * backward[g+1] : 0;
+        const emptyEdge = white[pos] * backward[g+1];
         backward[g] = fillEdge + emptyEdge;
-        const fillMass = forward[j] * fillEdge;
+        const mass = forward[j] * fillEdge;
+        // Reuse this consumed weight until the separator pass below.
+        placement[j] = mass;
         ext[pos] += forward[j] * emptyEdge;
-        if (fillMass) {
-          const end = pos + run;
-          for (let x = pos; x < end; x++) post[x] += fillMass;
-          if (separator) ext[end] += fillMass;
-        }
+        if (mass) addRunMass(post, pos, run, mass);
+      }
+      // For a given cell its empty edge precedes its separator edge
+      // in the original descending scan since every run has positive length.
+      if (k+1 < count) {
+        for (let g = slack; g >= 0; g--) ext[start+g+run] += placement[base+g];
       }
     }
+    return this.finishMass(line, length);
+  }
+
+  finishMass(line, length) {
+    const { input, post, ext } = this;
     for (let i = 0; i < length; i++) {
       const p = input[i];
       if (p === 0 || p === 1) { ext[i] = post[i] = p; continue; }
@@ -566,7 +743,7 @@ class Solver {
         if (!unknown) continue;
         if (this.units + 20 > stop) return 'budget';
         this.units += 20;
-        if (!this.bpLine(this.lines[id], len)) return 'contra';
+        if (!this.bpLine(this.lines[id], len, iters > 1 ? id : -1)) return 'contra';
         for (let k = 0, j = start; k < len; k++, j += stride) if (!grid[j]) {
           const old = dest[j];
           const raw = this.softChannel ? Math.max(0.0001, Math.min(0.9999, ext[k])) : ext[k];
@@ -600,10 +777,20 @@ class Solver {
 
   tryStableCore() {
     if (this.checkRounded()) return true;
+    // A lower threshold and shorter streak include every lock in the proof.
+    // Both limits apply: CORE's first two threshold pairs are incomparable.
+    const proven = [];
     for (const [th, st] of CORE) {
+      if (proven.some(([t, s]) => th <= t && st <= s && (th < t || st < s))) continue;
       const mark = this.top, count = this.lockBatch(th, st);
-      if (count && this.propagate(2*count, this.cap(25000)) === 1 && this.N-this.top <= 550
-          && this.exactFP1DFS(360, 360000, false)) return true;
+      if (count) {
+        const status = this.propagate(2*count, this.cap(25000));
+        if (status === -1) proven.push([th, st]);
+        if (status === 1 && this.N-this.top <= 550) {
+          if (this.exactFP1DFS(360, 360000, false)) return true;
+          if (!this.exactTruncated) proven.push([th, st]);
+        }
+      }
       this.undoMain(mark);
     }
     return false;
@@ -836,19 +1023,23 @@ class Solver {
     if (this.runStage(140, 6, 0.50, 1, false, true)) return true;
     this.undoMain(this.root);
     this.softChannel = false;
+    const firstErrors = this.nearErrors ?? Infinity;
     this.limit = this.units + Math.min(740000, 120000 + 165*unknown);
     if (this.runStage(100, 5, 0.50, 0.92, false, false)) return true;
     if (this.reflectRepair(96)) return true;
-    if (this.advanceFront(Math.min(870000, 110000 + 185*unknown))) return true;
+    if ((!this.near || this.nearErrors < firstErrors) &&
+        this.advanceFront(Math.min(870000, 110000 + 185*unknown))) return true;
     this.undoMain(this.root);
     this.softChannel = true;
+    const beforeLinear = this.nearErrors ?? Infinity;
     this.limit = this.units + Math.min(1020000, 160000 + 220*unknown);
     this.extendedLimit = this.limit + 280000;
     if (this.runStage(120, 6, 0.70, 1, true, true)) return true;
     this.undoMain(this.root);
     this.softChannel = false;
     this.limit = this.units + Math.min(560000, 110000 + 112*unknown);
-    if (this.runStage(72, 5, 0.50, 0.70, false, false)) return true;
+    if ((!this.near || this.nearErrors < beforeLinear) &&
+        this.runStage(72, 5, 0.50, 0.70, false, false)) return true;
     this.undoMain(this.root);
     this.limit = this.units + Math.min(760000, 180000 + 160*unknown);
     if (this.runStage(140, 6, 0.50, 1, false, true)) return true;
@@ -898,7 +1089,7 @@ class ConflictSearch extends Solver {
     const stats = this.stats = {decisions:0, conflicts:0, skipped:0, minUnknown:order.length, exit:'limit'};
     const stack = [];
     let cursor = 0, status = 1;
-    while (this.units < this.limit && stats.conflicts < 800) {
+    while (this.units < this.limit && stats.conflicts < 200) {
       if (status === 1) {
         stats.minUnknown = Math.min(stats.minUnknown, this.N-this.top);
         if (this.top === this.N) {
