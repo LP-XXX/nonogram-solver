@@ -45,9 +45,8 @@ function verify({ width, height, rows, cols }, grid) {
 
 function clamp(p) { return Math.min(1-1e-7, Math.max(1e-7,p)); }
 
-function channel(p) { return Math.max(1e-4, Math.min(1-1e-4,p)); }
-
-function dampMsg(old, v, damp, temp, linear) {
+function dampMsg(old, raw, damp, temp, linear) {
+  const v = clamp(raw);
   if (linear) {
     const odds = (v/(1-v))**temp;
     return damp*old + (1-damp)*(temp === 1 ? v : odds/(1+odds));
@@ -115,8 +114,12 @@ class Solver {
     this.neighbors = new Int8Array(N);
     this.r2c = new Float64Array(N); this.c2r = new Float64Array(N);
     this.marg = new Float64Array(N); this.streak = new Uint16Array(N);
+    this.frontDistance = new Uint16Array(N); this.frontRank = new Float64Array(N);
     this.rounded = new Int8Array(N); this.input = new Float64Array(L);
     this.ext = new Float64Array(L); this.post = new Float64Array(L);
+    this.alpha = new Float64Array((L+1)*(L+2));
+    this.beta = new Float64Array(L+3);
+    this.lo = new Int32Array(L+1); this.hi = new Int32Array(L+1);
     this.tail = 0;
   }
 
@@ -325,10 +328,7 @@ class Solver {
           }
         }
         if (moved) continue;
-        if (best < 0) {
-          best = grid.indexOf(UNKNOWN);
-          if (best < 0) return verify(this.puzzle, grid);
-        }
+        if (best < 0) return false;
         const mark = this.top;
         for (const v of [pref, 3-pref]) {
           if (this.guess(best, v, stop) === 1 && dfs()) return true;
@@ -340,126 +340,217 @@ class Solver {
       return this.top === N && verify(this.puzzle, grid);
     };
     const saved = this.top;
-    if (dfs()) return 1;
+    if (dfs()) return true;
+    this.exactTruncated = nodes > nodeLim || this.units >= stop;
     this.undoMain(saved);
-    return nodes > nodeLim || this.units >= stop ? 0 : -1;
-  }
-
-  // Compile the feasible part of the line automaton once per fixed-cell pattern.
-  // Index zero has zero mass and represents a missing edge in both passes.
-  prepareBP(line, length) {
-    const {M, type} = line, {input} = this;
-    const fixed = line.bpFixed ??= new Uint8Array(length);
-    let changed = !line.graph;
-    for (let k = 0; k < length; k++) {
-      const value = input[k] === 1 ? FILLED : input[k] === 0 ? EMPTY : UNKNOWN;
-      if (fixed[k] !== value) changed = true;
-      fixed[k] = value;
-    }
-    if (!changed) return;
-    const index = new Int32Array((length+1)*M);
-    index[length*M+M-1] = 1;
-    if (M > 1) index[length*M+M-2] = 1;
-    // Backward reachability discards prefixes that cannot possibly finish.
-    for (let k = length-1; k >= 0; k--) {
-      const here = k*M, next = here+M;
-      for (let i = 0; i < M; i++) {
-        const t = type[i];
-        if ((t < 2 && fixed[k] !== EMPTY && index[next+i+1]) ||
-            (t !== 1 && fixed[k] !== FILLED && index[next+i+(t===2)])) index[here+i]=1;
-      }
-    }
-    let count = 1;
-    const starts = new Int32Array(length+2);
-    // Positive states can finish; negative states also have a reachable prefix.
-    if (index[0]) index[0] = -1;
-    for (let k = 0; k <= length; k++) {
-      starts[k] = count;
-      for (let i = 0; i < M; i++) {
-        const pos = k*M+i;
-        if (index[pos] !== -1) { index[pos]=0; continue; }
-        index[pos] = count++;
-        if (k === length) continue;
-        const next = pos+M, t=type[i];
-        if (t < 2 && fixed[k] !== EMPTY && index[next+1]) index[next+1]=-1;
-        if (t !== 1 && fixed[k] !== FILLED && index[next+(t===2)]) index[next+(t===2)]=-1;
-      }
-    }
-    starts[length+1] = count;
-    const fill = new Int32Array(count), empty = new Int32Array(count);
-    for (let k = 0; k < length; k++) for (let i = 0; i < M; i++) {
-      const pos = k*M+i, id=index[pos];
-      if (!id) continue;
-      const t=type[i], next=pos+M;
-      if (t < 2 && fixed[k] !== EMPTY) fill[id]=index[next+1];
-      if (t !== 1 && fixed[k] !== FILLED) empty[id]=index[next+(t===2)];
-    }
-    line.graph = {starts,fill,empty,alpha:new Float64Array(count),beta:new Float64Array(count)};
+    return false;
   }
 
   bpLine(line, length) {
-    const {starts,fill,empty,alpha,beta} = line.graph;
-    const {input,ext,post} = this;
-    if (starts[1] === 1) return false;
-    alpha.fill(0);
-    alpha[1]=1;
-    for (let k=0; k<length; k++) {
-      const pf=input[k], pe=1-pf;
-      let mass=0;
-      for (let j=starts[k]; j<starts[k+1]; j++) {
-        const a=alpha[j];
-        alpha[fill[j]] += a*pf;
-        alpha[empty[j]] += a*pe;
-        mass += a;
+    const { input, ext, post } = this;
+    let plan = line.runPlan;
+    if (!plan) {
+      // A gap and the following internal states encode one whole filled run.
+      const runs = [], starts = [];
+      let first = 0, occupied = 0;
+      for (let state = 0; state < line.M; state++) if (line.type[state] === 2) {
+        const run = state - first;
+        runs.push(run); starts.push(occupied);
+        occupied += run + 1;
+        first = state + 1;
       }
-      // A common scale per position cancels in all marginal ratios.
-      if (mass < 1e-65) {
-        if (mass === 0) return false;
-        for (let j=starts[k+1]; j<starts[k+2]; j++) alpha[j] /= mass;
+      const minimum = Math.max(0, occupied - 1);
+      const span = length - minimum + 1;
+      if (!line.M || span < 1) return false;
+      starts.push(minimum);
+      plan = line.runPlan = { runs, starts, span,
+        forward: new Float64Array((runs.length + 1) * span),
+        placement: new Float64Array(runs.length * span), backward: new Float64Array(span),
+        black: new Float64Array(length), white: new Float64Array(length) };
+    }
+    const { runs, starts, span, forward, placement, backward, black, white } = plan;
+    const count = runs.length, slack = span - 1;
+    for (let i = 0; i < length; i++) {
+      const p = input[i], e = 1 - p, scale = 1 / Math.max(p, e);
+      black[i] = p * scale; white[i] = e * scale;
+      ext[i] = 0; post[i] = 0;
+    }
+    // At (k,g), k runs and g surplus whites have been consumed. Every
+    // arrangement is a unique path of surplus-white and whole-run edges.
+    forward[0] = 1;
+    for (let g = 1; g <= slack; g++) forward[g] = forward[g-1] * white[g-1];
+    for (let k = 0; k < count; k++) {
+      const base = k * span, next = base + span, start = starts[k], run = runs[k];
+      const separator = k + 1 < count;
+      let previous = 0;
+      for (let g = 0; g < span; g++) {
+        const pos = start + g, end = pos + run, j = base + g;
+        let weight = black[pos];
+        for (let x = pos + 1; x < end; x++) weight *= black[x];
+        if (separator) weight *= white[end];
+        placement[j] = weight;
+        const incoming = forward[j] * weight;
+        previous = forward[next + g] = g ? incoming + previous * white[starts[k+1] + g - 1] : incoming;
       }
     }
-    beta.fill(1,starts[length]);
-    for (let k=length-1; k>=0; k--) {
-      const pf=input[k], pe=1-pf;
-      let wF=0, wE=0;
-      for (let j=starts[k]; j<starts[k+1]; j++) {
-        const f=beta[fill[j]], e=beta[empty[j]], a=alpha[j];
-        wF += a*f; wE += a*e;
-        beta[j]=pf*f+pe*e;
+    const total = forward[count * span + slack];
+    if (!(total > 1e-190) || !Number.isFinite(total)) return this.dfaLine(line, length);
+    // Sum edge masses into both colors independently. This preserves a rare
+    // color even when subtracting its complement from the partition sum rounds to zero.
+    const tail = starts[count];
+    backward[slack] = 1;
+    for (let g = slack-1; g >= 0; g--) {
+      const pos = tail + g;
+      backward[g] = white[pos] * backward[g+1];
+      ext[pos] += forward[count * span + g] * backward[g];
+    }
+    for (let k = count-1; k >= 0; k--) {
+      const base = k * span, start = starts[k], run = runs[k], separator = k+1 < count;
+      for (let g = slack; g >= 0; g--) {
+        const pos = start + g, j = base + g;
+        const fillEdge = placement[j] * backward[g];
+        const emptyEdge = g < slack ? white[pos] * backward[g+1] : 0;
+        backward[g] = fillEdge + emptyEdge;
+        const fillMass = forward[j] * fillEdge;
+        ext[pos] += forward[j] * emptyEdge;
+        if (fillMass) {
+          const end = pos + run;
+          for (let x = pos; x < end; x++) post[x] += fillMass;
+          if (separator) ext[end] += fillMass;
+        }
       }
-      const weighted=pf*wF+pe*wE;
-      if (!(weighted > 0)) return false;
-      ext[k]=wF/(wF+wE); post[k]=pf*wF/weighted;
-      if (weighted < 1e-60) {
-        let peak=0;
-        for (let j=starts[k]; j<starts[k+1]; j++) peak=Math.max(peak,beta[j]);
-        if (peak < 1e-65 && peak > 0)
-          for (let j=starts[k]; j<starts[k+1]; j++) beta[j] /= peak;
-      }
+    }
+    for (let i = 0; i < length; i++) {
+      const p = input[i];
+      if (p === 0 || p === 1) { ext[i] = post[i] = p; continue; }
+      const fill = post[i], empty = ext[i];
+      const cavityFill = fill * (1-p), denominator = cavityFill + empty*p;
+      if (!(denominator > 0)) return this.dfaLine(line, length);
+      post[i] = fill / (fill + empty);
+      ext[i] = cavityFill / denominator;
     }
     return true;
   }
 
-  resetBP(seed) {
-    this.r2c.fill(0.5); this.c2r.fill(0.5); this.marg.fill(0.5); this.streak.fill(0);
-    for (let i = 0; seed && i < this.N; i++) {
-      const h = Math.imul(i+1, 2654435761 ^ Math.imul(seed,97531));
-      const d = ((h & 1023)/1023 - 0.5)*0.04;
-      this.r2c[i] += d; this.c2r[i] -= d;
+  dfaLine({M, type}, length) {
+    const { alpha, beta, lo, hi, input, ext, post } = this;
+    const last = M-1, end = Math.max(0, last-1);
+    let low = 0, high = 0;
+    lo[0] = hi[0] = 0; alpha[0] = 1;
+    for (let i = 0; i < length; i++) {
+      const base = i*M, next = base+M, pf = input[i], pe = 1-pf;
+      const left = Math.max(low, end-length+i+1), right = Math.min(last,high+1);
+      let sum = 0, advance = 0;
+      if (left > low) {
+        const t = type[left-1];
+        advance = alpha[base+left-1] * (t < 2 ? pf : t === 2 ? pe : 0);
+      }
+      for (let s = left; s <= right; s++) {
+        const t = type[s], a = s <= high ? alpha[base+s] : 0;
+        const mass = advance + (t === 0 || t === 3 ? a*pe : 0);
+        advance = a * (t < 2 ? pf : t === 2 ? pe : 0);
+        alpha[next+s] = mass; sum += mass;
+      }
+      if (!(sum > 0)) return false;
+      low = left; high = right;
+      while (!alpha[next+low]) low++;
+      while (!alpha[next+high]) high--;
+      const inv = 1/sum;
+      for (let s = low; s <= high; s++) alpha[next+s] *= inv;
+      lo[i+1] = low; hi[i+1] = high;
     }
+    beta.fill(0,0,M+1);
+    beta[last] = 1; beta[end] = 1;
+    for (let i = length-1; i >= 0; i--) {
+      const pf = input[i], pe = 1-pf, base = i*M;
+      const left = lo[i], right = hi[i];
+      // Ascending update preserves the two successor masses until consumed.
+      for (let s = left; s < lo[i+1]; s++) beta[s] = 0;
+      for (let s = hi[i+1]+1; s <= right+1; s++) beta[s] = 0;
+      let wF = 0, wE = 0, sum = 0;
+      for (let s = left; s <= right; s++) {
+        const t = type[s], next = beta[s+1], a = alpha[base+s];
+        const f = t < 2 ? next : 0;
+        const e = t === 2 ? next : t === 1 ? 0 : beta[s];
+        wF += a*f; wE += a*e;
+        sum += (beta[s] = pf*f + pe*e);
+      }
+      const weighted = pf*wF + pe*wE;
+      if (!(weighted > 0) || !(sum > 0)) return false;
+      ext[i] = wF/(wF+wE); post[i] = pf*wF/weighted;
+      const inv = 1/sum;
+      for (let s = left; s <= right; s++) beta[s] *= inv;
+    }
+    return true;
+  }
+
+  resetBP() {
+    this.r2c.fill(0.5); this.c2r.fill(0.5);
+    this.marg.fill(0.5); this.streak.fill(0);
+  }
+
+  rememberNear(rounded) {
+    const {W, H, puzzle} = this;
+    let errors = 0;
+    const previous = this.nearErrors ?? W + H + 1;
+    for (let y = 0; y < H; y++) {
+      if (!lineClueMatches(rounded, y*W, 1, W, puzzle.rows[y])) errors++;
+      if (errors >= previous) return;
+    }
+    for (let x = 0; x < W; x++) {
+      if (!lineClueMatches(rounded, x, W, H, puzzle.cols[x])) errors++;
+      if (errors >= previous) return;
+    }
+    this.nearErrors = errors;
+    this.near = rounded.slice();
+    this.nearConfidence = this.marg.slice();
+  }
+
+  repairBadLines() {
+    if (!this.near) return false;
+    this.undoMain(this.root);
+    const {W, H, N, puzzle, near, nearConfidence} = this;
+    const rows = new Uint8Array(H), cols = new Uint8Array(W);
+    for (let y = 0; y < H; y++)
+      rows[y] = +!lineClueMatches(near, y*W, 1, W, puzzle.rows[y]);
+    for (let x = 0; x < W; x++)
+      cols[x] = +!lineClueMatches(near, x, W, H, puzzle.cols[x]);
+    for (const radius of [0, 1, 2]) {
+      let count = 0;
+      for (let i = 0; i < N; i++) if (!this.grid[i]) {
+        const x = i%W, y = (i/W)|0;
+        let badRow = false, badCol = false;
+        for (let d = -radius; d <= radius; d++) {
+          badRow ||= !!rows[y+d];
+          badCol ||= !!cols[x+d];
+        }
+        // With the wider shell allow a confident crossing with one sound line.
+        const fixed = radius === 1 ? !(badRow && badCol) && Math.abs(nearConfidence[i]-0.5) > 0.499
+                                   : !(badRow || badCol);
+        if (!fixed) continue;
+        this.assign(i, near[i]); this.dirtyCell(i, 2*count++);
+      }
+      this.limit = this.units + 90000;
+      if (count && this.propagate(2*count) === 1 && N-this.top < 800 &&
+          this.exactFP1DFS(220, 85000, false)) return true;
+      this.undoMain(this.root);
+    }
+    return false;
   }
 
   checkRounded() {
     const { rounded, grid, marg } = this;
     for (let i = 0; i < grid.length; i++)
       rounded[i] = grid[i] || (marg[i] >= 0.5 ? FILLED : EMPTY);
-    if (!verify(this.puzzle, rounded)) return false;
+    if (!verify(this.puzzle, rounded)) {
+      this.rememberNear(rounded);
+      return false;
+    }
     for (let i = 0; i < grid.length; i++) if (!grid[i]) this.assign(i, rounded[i]);
     return true;
   }
 
   runBP(iters, damp, temp, linear, every, stop) {
-    const r3 = this.r3;
     const { grid, W, H, marg, streak, input, ext, post } = this;
     for (let it = 1; it <= iters; it++) {
       let delta = 0;
@@ -470,32 +561,21 @@ class Solver {
         let unknown = false;
         for (let k = 0, j = start; k < len; k++, j += stride) {
           if (grid[j]) input[k] = grid[j] === FILLED ? 1 : 0;
-          else { input[k] = r3 ? source[j] : channel(source[j]); unknown = true; }
+          else { input[k] = source[j]; unknown = true; }
         }
         if (!unknown) continue;
         if (this.units + 20 > stop) return 'budget';
         this.units += 20;
-        if (it === 1) this.prepareBP(this.lines[id], len);
-        if (!this.bpLine(this.lines[id], len)) {
-          if (r3) return 'contra';
-          if (this.units + 21 > stop) return 'budget';
-          const mark = this.top;
-          this.units++;
-          const feasible = this.solveLineDirect(id) >= 0;
-          this.undoMain(mark);
-          if (!feasible) return 'contra';
-          for (let k = 0; k < len; k++) if (input[k] > 0 && input[k] < 1)
-            input[k] = Math.max(0.001,Math.min(0.999,input[k]));
-          this.units += 20;
-          if (!this.bpLine(this.lines[id], len)) return 'numeric';
-        }
+        if (!this.bpLine(this.lines[id], len)) return 'contra';
         for (let k = 0, j = start; k < len; k++, j += stride) if (!grid[j]) {
-          const old = dest[j], v = dampMsg(old, r3 ? clamp(ext[k]) : channel(ext[k]), damp, temp, linear);
+          const old = dest[j];
+          const raw = this.softChannel ? Math.max(0.0001, Math.min(0.9999, ext[k])) : ext[k];
+          const v = dampMsg(old, raw, damp, temp, linear);
           delta = Math.max(delta, Math.abs(v-old)); dest[j] = v;
           if (!row) {
             const m = clamp(post[k]), prev = marg[j];
             const stable = (m >= 0.5) === (prev >= 0.5) && Math.abs(m-prev) < 0.001;
-            streak[j] = stable && Math.abs(m-0.5) >= 0.45 ? Math.min(65000,streak[j]+1) : 0;
+            streak[j] = stable && Math.abs(m-0.5) >= (this.strictStreak ? 0.4999 : 0.45) ? Math.min(65000,streak[j]+1) : 0;
             marg[j] = m;
           }
         }
@@ -520,27 +600,10 @@ class Solver {
 
   tryStableCore() {
     if (this.checkRounded()) return true;
-    if (this.r3) {
-      for (const [th, st] of CORE) {
-        const mark = this.top, count = this.lockBatch(th, st);
-        if (count && this.N-this.top <= 450 && this.propagate(2*count, this.cap(60000)) === 1
-            && this.exactFP1DFS(360,360000,false) === 1) return true;
-        this.undoMain(mark);
-      }
-      return false;
-    }
-    const refuted = [];
     for (const [th, st] of CORE) {
-      if (refuted.some(([t,s]) => th <= t && st <= s)) continue;
       const mark = this.top, count = this.lockBatch(th, st);
-      if (count) {
-        const propagation = this.propagate(2*count, this.cap(25000));
-        let result = propagation === -1 ? -1 : 0;
-        if (propagation === 1 && this.N-this.top <= 550)
-          result = this.exactFP1DFS(350,280000,false);
-        if (result === 1) return true;
-        if (result === -1) refuted.push([th,st]);
-      }
+      if (count && this.propagate(2*count, this.cap(25000)) === 1 && this.N-this.top <= 550
+          && this.exactFP1DFS(360, 360000, false)) return true;
       this.undoMain(mark);
     }
     return false;
@@ -548,25 +611,80 @@ class Solver {
 
   cap(units) { return Math.min(this.limit, this.units+units); }
 
-  runStage(initIt, stepIt, damp, temp, linear, seed, cascade) {
-    this.resetBP(seed);
-    const bp = (n, every) => this.runBP(n, damp, temp, linear, every, this.limit);
-    let status = bp(initIt, this.r3 ? 40 : 25);
-    if (status === 'solved') return true;
-    if (status === 'budget' || (status === 'contra' || status === 'numeric')) return false;
-    if (this.tryStableCore()) return true;
-    for (let step = 0; step < (this.r3 ? 320 : 240) && this.units < this.limit; step++) {
-      const rem = this.N-this.top;
-      if (this.r3 && rem <= 420) return this.exactFP1DFS(400,440000,false) === 1;
-      if (!this.r3 && rem <= 520) {
-        const result = this.exactFP1DFS(600,400000,false);
-        if (result !== 0 || rem <= 140) return result === 1;
+  // Advance a small region of reliable guesses. Recompute messages after each
+  // batch so a distant polarized island can still change as the boundary moves.
+  advanceFront(budget) {
+    this.undoMain(this.root);
+    this.limit = this.units + budget;
+    this.resetBP();
+    this.strictStreak = true;
+    try {
+      const { W, H, N, grid, marg, streak } = this;
+      for (let step = 0; step < 260 && this.units < this.limit; step++) {
+        const status = this.runBP(step ? 5 : 48, 0.5, 0.85, false, 0, this.limit);
+        if (status === 'solved') return true;
+        if (status === 'contra' || status === 'budget') break;
+        const unresolved = N - this.top;
+        if (unresolved <= 240 && this.exactFP1DFS(240, 90000, false)) return true;
+        const pool = [];
+        let first = Infinity;
+        for (let i = 0; i < N; i++) if (!grid[i]) {
+          const x=i%W, y=Math.floor(i/W);
+          const distance = Math.min(x,W-1-x,y,H-1-y);
+          this.frontDistance[i]=distance;
+          first=Math.min(first,distance);
+          pool.push(i);
+        }
+        const zone = first + Math.max(4, Math.floor(Math.min(W,H)/6));
+        const rank = i => Math.min(14,-Math.log(Math.max(1e-7,Math.min(marg[i],1-marg[i]))))
+          + (streak[i]>=4 ? 1 : 0) - 0.8*Math.max(0,this.frontDistance[i]-zone);
+        for (const i of pool) this.frontRank[i]=rank(i);
+        pool.sort((a,b)=>this.frontRank[b]-this.frontRank[a] || a-b);
+        const cap = Math.max(2, Math.min(45, Math.ceil(unresolved/36)));
+        let guesses = 0;
+        for (const i of pool) {
+          if (grid[i]) continue;
+          if (guesses && (streak[i]<4 || this.frontDistance[i]>zone)) break;
+          const mark=this.top, v=marg[i]>=0.5 ? FILLED : EMPTY;
+          const res=this.guess(i,v,this.limit);
+          if (res!==1) {
+            this.undoMain(mark);
+            if (res===-2 || this.guess(i,3-v,this.limit)!==1) return false;
+            break;
+          }
+          if (++guesses===cap) break;
+        }
+        if (this.top===N) return verify(this.puzzle,grid);
       }
+      return false;
+    } finally {
+      this.strictStreak=false;
+    }
+  }
+
+
+  runStage(initIt, stepIt, damp, temp, linear, cascade) {
+    this.resetBP();
+    const bp = (n, every) => this.runBP(n, damp, temp, linear, every, this.limit);
+    let status = bp(initIt, 25);
+    if (status === 'solved') return true;
+    if (status === 'budget' || status === 'contra') return false;
+    if (this.tryStableCore()) return true;
+    for (let step = 0; step < 320 && this.units < this.limit; step++) {
+      const rem = this.N-this.top;
+      if (this.softChannel) {
+        // Extend a promising trajectory only after it has substantially reduced the board.
+        if (rem <= 700 || rem < 0.35*(this.N-this.root)) this.limit = this.extendedLimit;
+        if (rem <= 520) {
+          if (this.exactFP1DFS(600, 400000, false)) return true;
+          if (!this.exactTruncated || rem <= 140) return false;
+        }
+      } else if (rem <= 420) return this.exactFP1DFS(400, 440000, false);
       let locked = false;
       if (cascade) {
         for (const [th, st] of CASCADE) {
           const mark = this.top, count = this.lockBatch(th, st);
-          if (count >= 10 && this.propagate(2*count, this.cap(this.r3 ? 60000 : 15000)) === 1) {
+          if (count >= 10 && this.propagate(2*count, this.cap(60000)) === 1) {
             locked = true; break;
           }
           this.undoMain(mark);
@@ -583,45 +701,161 @@ class Solver {
           }
           if (f && score < 0.35) break;
           const v = this.marg[best] >= 0.5 ? FILLED : EMPTY, mark = this.top;
-          const result = this.guess(best, v, this.cap(this.r3 ? 40000 : 10000));
+          const result = this.guess(best, v, this.cap(40000));
           if (result !== 1) {
             this.undoMain(mark);
-            if (result === -2 || this.guess(best, 3-v, this.cap(this.r3 ? 40000 : 10000)) !== 1) return false;
+            if (result === -2 || this.guess(best, 3-v, this.cap(40000)) !== 1) return false;
             break;
           }
         }
       }
       if (this.top === this.N) return verify(this.puzzle, this.grid);
-      status = bp(locked ? (this.r3 ? 48 : 12) : stepIt, 0);
+      status = bp(locked ? (this.softChannel ? 12 : 10) : stepIt, 0);
       if (status === 'solved') return true;
-      if (status === 'budget' || (status === 'contra' || status === 'numeric')) return false;
+      if (status === 'budget' || status === 'contra') return false;
       if (cascade && (locked || step % 4 === 3) && this.tryStableCore()) return true;
     }
     return false;
   }
 
-  solvePuzzle() {
-    if (this.initial() !== 1 || this.top === this.N) return;
-    if (this.N-this.root <= 250 && this.exactFP1DFS(200,120000,false) === 1) return;
-    for (const stage of PORTFOLIO) {
-      this.undoMain(this.root);
-      this.r3 = stage.r3;
-      this.limit = this.units + stage.units;
-      if (this.runStage(...stage.args) && verify(this.puzzle,this.grid)) return;
+  // Project a field of cell weights onto the nearest clue-valid row or column.
+  // A run's displacement from its left-packed position is nondecreasing.
+  // Prefix maxima over these displacements recover the optimum in O(runs * slack).
+  projectLines(rows, field, out, work) {
+    const { W, H, grid, puzzle } = this;
+    const clues = rows ? puzzle.rows : puzzle.cols;
+    const length = rows ? W : H, stride = rows ? 1 : W;
+    const { prefix, best, path, packed } = work;
+    for (let line = 0; line < clues.length; line++) {
+      const start = rows ? line * W : line, clue = clues[line];
+      let used = -1;
+      for (let r = 0; r < clue.length; r++) {
+        packed[r] = used + 1;
+        used += 1 + clue[r];
+      }
+      const slack = length - used;
+      prefix[0] = 0;
+      for (let i = 0, j = start; i < length; i++, j += stride) {
+        const weight = grid[j] ? (grid[j] === FILLED ? 1e6 : -1e6) : field[j];
+        prefix[i+1] = prefix[i] + weight;
+        out[j] = -1;
+      }
+      if (!clue.length) continue;
+      best.fill(0, 0, slack + 1);
+      for (let r = 0; r < clue.length; r++) {
+        const left = packed[r], right = left + clue[r], offset = r * (length+1);
+        let high = -Infinity, winner = 0;
+        for (let d = 0; d <= slack; d++) {
+          const score = best[d] + prefix[right+d] - prefix[left+d];
+          if (score > high) { high = score; winner = d; }
+          best[d] = high;
+          path[offset+d] = winner;
+        }
+      }
+      let d = slack;
+      for (let r = clue.length-1; r >= 0; r--) {
+        d = path[r*(length+1)+d];
+        let j = start + (packed[r]+d)*stride;
+        for (let k = 0; k < clue[r]; k++, j += stride) out[j] = 1;
+      }
     }
+  }
+
+
+  // Relaxed row/column reflections retain a continuous disagreement field.
+  // Free unstable cells and their neighborhoods before an exact repair.
+  reflectRepair(iterations = 160) {
     this.undoMain(this.root);
+    const {W, H, N, grid, marg} = this;
+    const length = Math.max(W, H);
+    const work = {prefix: new Float64Array(length+1), best: new Float64Array(length+1),
+      path: new Int32Array((length+1)*(length+1)), packed: new Int32Array(length+1)};
+    const field = new Float64Array(N), reflected = new Float64Array(N);
+    const row = new Int8Array(N), col = new Int8Array(N);
+    const witness = new Int8Array(N), stability = new Uint16Array(N);
+    const distance = new Int32Array(N);
+    for (let i = 0; i < N; i++) field[i] = 2*marg[i]-1;
+    const unknown = N - this.root;
+    let best = unknown+1;
+    for (let step = 1; step <= iterations; step++) {
+      this.projectLines(true, field, row, work);
+      for (let i = 0; i < N; i++) reflected[i] = 2*row[i]-field[i];
+      this.projectLines(false, reflected, col, work);
+      let errors = 0;
+      for (let i = 0; i < N; i++) {
+        const vote = row[i] === col[i] ? row[i] : 0;
+        if (!vote) errors++;
+        stability[i] = vote && vote === witness[i] ? stability[i]+1 : 0;
+        witness[i] = vote;
+        field[i] = 0.97*field[i] + 0.03*row[i] + 0.8*(col[i]-row[i]);
+      }
+      if (!errors) {
+        for (let i = 0; i < N; i++) this.rounded[i] = row[i]>0 ? FILLED : EMPTY;
+        if (verify(this.puzzle, this.rounded)) {
+          for (let i = 0; i < N; i++) if (!grid[i]) this.assign(i, this.rounded[i]);
+          return true;
+        }
+      }
+      const canRepair = errors <= Math.max(16, unknown/10) && step >= 8 &&
+        (step % 24 === 0 || step === iterations);
+      if (!canRepair || errors > best+8) continue;
+      best = Math.min(best, errors);
+      // Manhattan distance from the current disagreements and recently changed
+      // votes. Expand the free region if the first shell is inconsistent.
+      for (let i = 0; i < N; i++) {
+        let d = stability[i] >= 5 || grid[i] ? W+H : 0;
+        if (i%W) d = Math.min(d, distance[i-1]+1);
+        if (i>=W) d = Math.min(d, distance[i-W]+1);
+        distance[i] = d;
+      }
+      for (let i=N-1; i>=0; i--) {
+        if (i%W<W-1) distance[i] = Math.min(distance[i], distance[i+1]+1);
+        if (i+W<N) distance[i] = Math.min(distance[i], distance[i+W]+1);
+      }
+      for (const radius of [1,3]) {
+        let count = 0;
+        for (let i=0; i<N; i++) if (!grid[i] && distance[i]>radius && witness[i]) {
+          this.assign(i, witness[i]>0 ? FILLED : EMPTY);
+          this.dirtyCell(i, 2*count++);
+        }
+        this.limit = this.units + 14000;
+        if (count && this.propagate(2*count) === 1 && N-this.top <= 320 &&
+            this.exactFP1DFS(64, 12000, false)) return true;
+        this.undoMain(this.root);
+      }
+    }
+    return false;
+  }
+
+  solvePuzzle() {
+    const unknown = this.N - this.root;
+    if (unknown <= 250 && this.exactFP1DFS(800, 160000, false)) return true;
+    this.softChannel = true;
+    this.limit = this.units + Math.min(1000000, 230000 + 245*unknown);
+    this.extendedLimit = this.limit + Math.min(1050000, 250*unknown);
+    if (this.runStage(140, 6, 0.50, 1, false, true)) return true;
+    this.undoMain(this.root);
+    this.softChannel = false;
+    this.limit = this.units + Math.min(740000, 120000 + 165*unknown);
+    if (this.runStage(100, 5, 0.50, 0.92, false, false)) return true;
+    if (this.reflectRepair(96)) return true;
+    if (this.advanceFront(Math.min(870000, 110000 + 185*unknown))) return true;
+    this.undoMain(this.root);
+    this.softChannel = true;
+    this.limit = this.units + Math.min(1020000, 160000 + 220*unknown);
+    this.extendedLimit = this.limit + 280000;
+    if (this.runStage(120, 6, 0.70, 1, true, true)) return true;
+    this.undoMain(this.root);
+    this.softChannel = false;
+    this.limit = this.units + Math.min(560000, 110000 + 112*unknown);
+    if (this.runStage(72, 5, 0.50, 0.70, false, false)) return true;
+    this.undoMain(this.root);
+    this.limit = this.units + Math.min(760000, 180000 + 160*unknown);
+    if (this.runStage(140, 6, 0.50, 1, false, true)) return true;
+    this.undoMain(this.root);
+    return this.repairBadLines();
   }
 }
-
-// Each restart begins at the propagated root with fresh BP messages.
-// args: initial sweeps, warm sweeps, damping, temperature, linear, bias, cascade.
-const PORTFOLIO = [
-  {r3:false, units:1800000, args:[140,6,0.5,1,false,0,true]},
-  {r3:true,  units:650000,  args:[320,24,0.5,1,false,0,true]},
-  {r3:false, units:1050000, args:[120,6,0.7,1,true,0,true]},
-  {r3:true,  units:1500000, args:[192,20,0.5,0.92,false,0,false]},
-  {r3:false, units:650000,  args:[120,4,0.5,0.80,false,1,false]},
-];
 
 // Directory driver
 const input = process.env.MAKEFUN_INPUT_DIR ?? '/input';
@@ -630,7 +864,7 @@ const ids = readdirSync(input).sort().filter(id => existsSync(join(input, id, 'p
 for (const id of ids) {
   const puzzle = parsePuzzle(readFileSync(join(input,id,'puzzle.txt'),'utf8'));
   const s = new Solver(puzzle);
-  s.solvePuzzle();
+  if (s.initial() === 1 && s.top < s.N) s.solvePuzzle();
   mkdirSync(join(output,id), {recursive:true});
   writeFileSync(join(output,id,'solution.txt'),formatGrid(s.W,s.H,s.grid));
 }
