@@ -853,7 +853,87 @@ class Solver {
     this.limit = this.units + Math.min(760000, 180000 + 160*unknown);
     if (this.runStage(140, 6, 0.50, 1, false, true)) return true;
     this.undoMain(this.root);
-    return this.repairBadLines();
+    if (this.repairBadLines()) return true;
+    if (!this.near) return false;
+    const repair = new ConflictSearch(this.puzzle);
+    const solved = repair.search(this.near, this.nearConfidence);
+    this.conflictStats = repair.stats;
+    if (solved) {
+      for (let i = 0; i < this.N; i++) if (!this.grid[i]) this.assign(i, repair.grid[i]);
+    }
+    return solved;
+  }
+}
+
+// Each deduction depends only on older fixed cells on its source line.
+class ConflictSearch extends Solver {
+  solveLineDirect(id) {
+    const before = this.top;
+    const result = super.solveLineDirect(id);
+    for (let k = before; k < this.top; k++) this.reason[this.trail[k]] = id;
+    if (result < 0) this.failedLine = id;
+    return result;
+  }
+
+  decisionsForConflict() {
+    const needed = new Uint8Array(this.lines.length);
+    needed[this.failedLine] = 1;
+    const decisions = new Set();
+    for (let k = this.top - 1; k >= this.root; k--) {
+      const i = this.trail[k], y = Math.floor(i / this.W), col = this.H + i % this.W;
+      if (!needed[y] && !needed[col]) continue;
+      const reason = this.reason[i];
+      if (reason < 0) decisions.add(i);
+      else needed[reason] = 1;
+    }
+    return decisions;
+  }
+
+  search(near, confidence) {
+    this.reason = new Int32Array(this.N);
+    if (this.initial() !== 1) return false;
+    const order = Array.from(this.grid.keys()).filter(i => !this.grid[i]);
+    order.sort((a,b) => Math.abs(confidence[b]-0.5) - Math.abs(confidence[a]-0.5) || a-b);
+    this.limit = this.units + 65000;
+    const stats = this.stats = {decisions:0, conflicts:0, skipped:0, minUnknown:order.length, exit:'limit'};
+    const stack = [];
+    let cursor = 0, status = 1;
+    while (this.units < this.limit && stats.conflicts < 800) {
+      if (status === 1) {
+        stats.minUnknown = Math.min(stats.minUnknown, this.N-this.top);
+        if (this.top === this.N) {
+          stats.exit = 'complete';
+          return verify(this.puzzle, this.grid);
+        }
+        while (this.grid[order[cursor]]) cursor++;
+        const i = order[cursor];
+        stack.push({i, cursor, mark:this.top, firstConflict:null});
+        this.reason[i] = -1;
+        stats.decisions++;
+        status = this.guess(i, near[i], this.limit);
+        continue;
+      }
+      if (status === -2) break;
+      stats.conflicts++;
+      let causes = this.decisionsForConflict();
+      while (stack.length) {
+        const frame = stack[stack.length-1];
+        this.undoMain(frame.mark);
+        if (causes.delete(frame.i)) {
+          if (!frame.firstConflict) {
+            frame.firstConflict = causes;
+            cursor = frame.cursor + 1;
+            this.reason[frame.i] = -1;
+            status = this.guess(frame.i, 3-near[frame.i], this.limit);
+            break;
+          }
+          for (const i of frame.firstConflict) causes.add(i);
+        } else stats.skipped++;
+        stack.pop();
+      }
+      if (!stack.length) { stats.exit = 'exhausted'; return false; }
+    }
+    return false;
   }
 }
 
