@@ -124,6 +124,7 @@ class Solver {
     this.neighbors = new Int8Array(N);
     this.r2c = new Float64Array(N); this.c2r = new Float64Array(N);
     this.marg = new Float64Array(N); this.streak = new Uint16Array(N);
+    this.frontDistance = new Uint16Array(N); this.frontRank = new Float64Array(N);
     this.rounded = new Int8Array(N); this.input = new Float64Array(L);
     this.ext = new Float64Array(L); this.post = new Float64Array(L);
     this.alpha = new Float64Array((L+1)*(L+2));
@@ -447,7 +448,7 @@ class Solver {
           if (!row) {
             const m = clamp(post[k]), prev = marg[j];
             const stable = (m >= 0.5) === (prev >= 0.5) && Math.abs(m-prev) < 0.001;
-            streak[j] = stable && Math.abs(m-0.5) >= 0.45 ? Math.min(65000,streak[j]+1) : 0;
+            streak[j] = stable && Math.abs(m-0.5) >= (this.strictStreak ? 0.4999 : 0.45) ? Math.min(65000,streak[j]+1) : 0;
             marg[j] = m;
           }
         }
@@ -474,8 +475,8 @@ class Solver {
     if (this.checkRounded()) return true;
     for (const [th, st] of CORE) {
       const mark = this.top, count = this.lockBatch(th, st);
-      if (count && this.N-this.top <= 450 && this.propagate(2*count, this.cap(15000)) === 1
-          && this.exactFP1DFS(90, 90000, false)) return true;
+      if (count && this.N-this.top <= 450 && this.propagate(2*count, this.cap(60000)) === 1
+          && this.exactFP1DFS(360, 360000, false)) return true;
       this.undoMain(mark);
     }
     return false;
@@ -483,21 +484,73 @@ class Solver {
 
   cap(units) { return Math.min(this.limit, this.units+units); }
 
+  // Advance a small region of reliable guesses. Recompute messages after each
+  // batch so a distant polarized island can still change as the boundary moves.
+  advanceFront(budget) {
+    this.undoMain(this.root);
+    this.limit = this.units + budget;
+    this.resetBP(0);
+    this.strictStreak = true;
+    try {
+      const { W, H, N, grid, marg, streak } = this;
+      for (let step = 0; step < 260 && this.units < this.limit; step++) {
+        const status = this.runBP(step ? 5 : 48, 0.5, 0.85, false, 0, this.limit);
+        if (status === 'solved') return true;
+        if (status === 'contra' || status === 'budget') break;
+        const unresolved = N - this.top;
+        if (unresolved <= 240 && this.exactFP1DFS(240, 90000, false)) return true;
+        const pool = [];
+        let first = Infinity;
+        for (let i = 0; i < N; i++) if (!grid[i]) {
+          const x=i%W, y=Math.floor(i/W);
+          const distance = Math.min(x,W-1-x,y,H-1-y);
+          this.frontDistance[i]=distance;
+          first=Math.min(first,distance);
+          pool.push(i);
+        }
+        const zone = first + Math.max(4, Math.floor(Math.min(W,H)/6));
+        const rank = i => Math.min(14,-Math.log(Math.max(1e-7,Math.min(marg[i],1-marg[i]))))
+          + (streak[i]>=4 ? 1 : 0) - 0.8*Math.max(0,this.frontDistance[i]-zone);
+        for (const i of pool) this.frontRank[i]=rank(i);
+        pool.sort((a,b)=>this.frontRank[b]-this.frontRank[a] || a-b);
+        const cap = Math.max(2, Math.min(45, Math.ceil(unresolved/36)));
+        let guesses = 0;
+        for (const i of pool) {
+          if (grid[i]) continue;
+          if (guesses && (streak[i]<4 || this.frontDistance[i]>zone)) break;
+          const mark=this.top, v=marg[i]>=0.5 ? FILLED : EMPTY;
+          const res=this.guess(i,v,this.limit);
+          if (res!==1) {
+            this.undoMain(mark);
+            if (res===-2 || this.guess(i,3-v,this.limit)!==1) return false;
+            break;
+          }
+          if (++guesses===cap) break;
+        }
+        if (this.top===N) return verify(this.puzzle,grid);
+      }
+      return false;
+    } finally {
+      this.strictStreak=false;
+    }
+  }
+
+
   runStage(initIt, stepIt, damp, temp, linear, seed, cascade) {
     this.resetBP(seed);
     const bp = (n, every) => this.runBP(n, damp, temp, linear, every, this.limit);
-    let status = bp(initIt, 40);
+    let status = bp(initIt*4, 40);
     if (status === 'solved') return true;
     if (status === 'budget' || status === 'contra') return false;
     if (this.tryStableCore()) return true;
-    for (let step = 0; step < 80 && this.units < this.limit; step++) {
+    for (let step = 0; step < 320 && this.units < this.limit; step++) {
       const rem = this.N-this.top;
-      if (rem <= 420) return this.exactFP1DFS(100,110000,false);
+      if (rem <= 420) return this.exactFP1DFS(400, 440000,false);
       let locked = false;
       if (cascade) {
         for (const [th, st] of CASCADE) {
           const mark = this.top, count = this.lockBatch(th, st);
-          if (count >= 10 && this.propagate(2*count, this.cap(15000)) === 1) {
+          if (count >= 10 && this.propagate(2*count, this.cap(60000)) === 1) {
             locked = true; break;
           }
           this.undoMain(mark);
@@ -514,16 +567,16 @@ class Solver {
           }
           if (f && score < 0.35) break;
           const v = this.marg[best] >= 0.5 ? FILLED : EMPTY, mark = this.top;
-          const result = this.guess(best, v, this.cap(10000));
+          const result = this.guess(best, v, this.cap(40000));
           if (result !== 1) {
             this.undoMain(mark);
-            if (result === -2 || this.guess(best, 3-v, this.cap(10000)) !== 1) return false;
+            if (result === -2 || this.guess(best, 3-v, this.cap(40000)) !== 1) return false;
             break;
           }
         }
       }
       if (this.top === this.N) return verify(this.puzzle, this.grid);
-      status = bp(locked ? 12 : stepIt, 0);
+      status = bp(locked ? 48 : stepIt*4, 0);
       if (status === 'solved') return true;
       if (status === 'budget' || status === 'contra') return false;
       if (cascade && (locked || step % 4 === 3) && this.tryStableCore()) return true;
@@ -534,15 +587,17 @@ class Solver {
   solvePuzzle(budget) {
     const end = this.units + budget;
     this.limit = end;
-    if (this.N-this.root <= 250 && this.exactFP1DFS(200,120000,false)) return true;
+    if (this.N-this.root <= 250 && this.exactFP1DFS(800, 480000,false)) return true;
+    let stageIndex=0;
     for (const [share, ...args] of STAGES) {
+      if (++stageIndex===2 && this.advanceFront(Math.min(1800000,end-this.units))) return true;
       this.undoMain(this.root);
-      this.limit = Math.min(end, this.units+Math.floor(share*budget));
+      this.limit = Math.min(end, this.units+Math.floor(Math.min(1,share*1.5)*budget));
       if (this.units < this.limit && this.runStage(...args)) return true;
     }
     this.undoMain(this.root);
     this.limit = end;
-    return this.exactFP1DFS(250,end-this.units,true);
+    return this.exactFP1DFS(1000,end-this.units,true);
   }
 }
 
@@ -550,23 +605,21 @@ class Solver {
 const input = process.env.MAKEFUN_INPUT_DIR ?? '/input';
 const output = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 const ids = readdirSync(input).sort().filter(id => existsSync(join(input, id, 'puzzle.txt')));
-let remaining = 7000000;
-const jobs = ids.map((id, index) => {
+for (const id of ids) {
   const puzzle = parsePuzzle(readFileSync(join(input,id,'puzzle.txt'),'utf8'));
-  const s = new Solver(puzzle), valid = s.initial() === 1;
-  remaining -= s.units;
-  return { id, index, s, unknown: s.N-s.top, valid, solved: valid && s.top === s.N && verify(puzzle,s.grid) };
-});
-const order = [...jobs].sort((a,b) => a.unknown-b.unknown || a.s.N-b.s.N || a.index-b.index);
-for (let i = 0; i < order.length; i++) {
-  const job = order[i], s = job.s;
-  if (job.solved || !job.valid) continue;
-  const budget = Math.min(remaining,2600000,Math.max(50000,Math.floor(remaining/(order.length-i))));
-  const before = s.units;
-  job.solved = s.solvePuzzle(budget);
-  remaining -= s.units-before;
-}
-for (const {id,s} of jobs) {
+  const s = new Solver(puzzle);
+  if (s.initial() === 1 && s.top < s.N) {
+    const unknown = s.N - s.root;
+    const filled = puzzle.rows.reduce((total,row) => row.reduce((n,run) => n+run,total),0);
+    const balance = Math.max(0, 1 - 4*Math.abs(filled/s.N - 0.5));
+    // Balanced, largely unresolved boards receive the largest search allowances.
+    const budget = Math.min(10400000, Math.floor(80000 + 280*s.N + unknown*(1500+800*balance)));
+    if (!s.solvePuzzle(budget) && unknown > 250) {
+      s.undoMain(s.root);
+      s.limit = s.units + Math.min(1800000, 200000 + 420*unknown);
+      if (!s.runStage(48,5,0.50,0.92,false,0,false)) s.undoMain(s.root);
+    }
+  }
   mkdirSync(join(output,id), {recursive:true});
   writeFileSync(join(output,id,'solution.txt'),formatGrid(s.W,s.H,s.grid));
 }
